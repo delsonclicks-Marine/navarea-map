@@ -252,7 +252,8 @@ def main():
             if not msgs:
                 print("Full page content:")
                 print(page)
-                raise SystemExit("NAVAREA XI returned no messages")
+                print("NAVAREA XI skipped: no messages returned")
+                continue
             for msg in msgs:
                 features.extend(build_features_jcg(msg))
 
