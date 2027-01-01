@@ -30,8 +30,8 @@ JCG_COORD_RE = re.compile(
     r"(\d{1,3})-(\d{1,2}(?:\.\d+)?)(?:-(\d{1,2}(?:\.\d+)?))?([EW])"
 )
 JCG_MSG_RE = re.compile(
-    r"<STRONG>\s*NO\.(\d{2}-\d{4})\s+Date:(\d{4}/\d{2}/\d{2})\s+(\d{2}) UTC\s*</STRONG>",
-    re.IGNORECASE,
+    r"<STRONG>\s*NO\.(\d{2}-\d{4})\s+Date:(\d{4}/\d{2}/\d{2})\s+\d{2} UTC\s*</STRONG>",
+    re.IGNORECASE | re.DOTALL,
 )
 RADIUS_RE = re.compile(r"RADIUS OF\s+([\d.]+)\s+MILES", re.IGNORECASE)
 VOLCANO_RE = re.compile(r"VOLCANO NAME:", re.IGNORECASE)
