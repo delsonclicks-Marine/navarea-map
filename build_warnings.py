@@ -1,44 +1,54 @@
 import os
 import re
 import json
+import math
+import html
 import urllib.request
 
 # Sources to start with. Add more NAVAREA URLs to this list later.
 SOURCES = [
-    "https://msi.nga.mil/apology_objects/DailyMemIV.txt",
-    "https://msi.nga.mil/apology_objects/DailyMemXII.txt",
+    {"name": "IV", "url": "https://msi.nga.mil/apology_objects/DailyMemIV.txt", "type": "nga_text"},
+    {"name": "XII", "url": "https://msi.nga.mil/apology_objects/DailyMemXII.txt", "type": "nga_text"},
+    {"name": "XI", "url": "https://www1.kaiho.mlit.go.jp/TUHO/keiho/cgi//disp_warnings.cgi", "type": "jcg_html"},
 ]
 
 OUTPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "warnings.geojson")
 
-# Matches coordinates like 49-25N 054-00W or 10-11.10N 075-45.10W
+# ---------- NGA (IV, XII) patterns ----------
 COORD_RE = re.compile(
     r"(\d{1,2})-(\d{2}(?:\.\d+)?)([NS])\s+(\d{1,3})-(\d{2}(?:\.\d+)?)([EW])"
 )
-
-# Matches a warning header such as "NAVAREA IV 2064/26" or "NAVAREA XII 915/26"
 HEADER_RE = re.compile(r"^NAVAREA\s+([IVXL]+)\s+(\d+/\d+)", re.MULTILINE)
-
-# Matches a lettered list item at the start of a line, e.g. "   A. PT REYES 37-55.00N ..."
 LIST_ITEM_RE = re.compile(r"^\s*[A-Z]{1,4}\.\s", re.MULTILINE)
-
-# Words that signal the coordinates describe an area boundary
 AREA_WORDS_RE = re.compile(r"\b(BOUND BY|BOUNDED BY|WITHIN|IN AREA|AREA BOUND)\b", re.IGNORECASE)
-
-# Words that signal a mobile offshore drilling unit (rig) list
 RIG_WORDS_RE = re.compile(r"MOBILE OFFSHORE DRILLING UNIT|\bMODU\b", re.IGNORECASE)
 
+# ---------- JCG (NAVAREA XI) patterns ----------
+# Matches DMS (28-15-15N), DM (15-03N), with optional decimal parts
+JCG_COORD_RE = re.compile(
+    r"(\d{1,2})-(\d{1,2}(?:\.\d+)?)(?:-(\d{1,2}(?:\.\d+)?))?([NS])\s+"
+    r"(\d{1,3})-(\d{1,2}(?:\.\d+)?)(?:-(\d{1,2}(?:\.\d+)?))?([EW])"
+)
+JCG_MSG_RE = re.compile(
+    r"<STRONG>\s*NO\.(\d{2}-\d{4})\s+Date:(\d{4}/\d{2}/\d{2})\s+(\d{2}) UTC\s*</STRONG>",
+    re.IGNORECASE,
+)
+RADIUS_RE = re.compile(r"RADIUS OF\s+([\d.]+)\s+MILES", re.IGNORECASE)
+VOLCANO_RE = re.compile(r"VOLCANO NAME:", re.IGNORECASE)
+CANCEL_ONLY_RE = re.compile(r"^\s*CANCEL\b", re.IGNORECASE | re.MULTILINE)
 
-def dms_to_decimal(deg, minutes, hemi):
-    """Convert degrees and minutes (decimal minutes allowed) to a signed decimal."""
-    value = int(deg) + float(minutes) / 60.0
+
+# ---------- helpers ----------
+def dms_to_decimal(deg, minutes, seconds, hemi):
+    value = float(deg) + float(minutes) / 60.0
+    if seconds is not None:
+        value += float(seconds) / 3600.0
     if hemi in ("S", "W"):
         value = -value
     return round(value, 5)
 
 
 def wrap_lon(lon):
-    """Keep longitude in the -180 to 180 range."""
     while lon > 180:
         lon -= 360
     while lon < -180:
@@ -46,22 +56,31 @@ def wrap_lon(lon):
     return round(lon, 5)
 
 
+def dedupe(points):
+    cleaned = []
+    for c in points:
+        if not cleaned or cleaned[-1] != c:
+            cleaned.append(c)
+    return cleaned
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+# ---------- NGA (IV, XII) ----------
 def parse_coords(text):
-    """Return a list of [lon, lat] pairs found in the text, in order."""
     points = []
     for m in COORD_RE.finditer(text):
-        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3))
-        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), m.group(6)))
+        lat = dms_to_decimal(m.group(1), m.group(2), None, m.group(3))
+        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), None, m.group(6)))
         points.append([lon, lat])
     return points
 
 
 def parse_rigs(text):
-    """Return a list of (name, [lon, lat]) for each rig in a MODU list.
-
-    Each rig entry starts with a lettered item, and its name may wrap onto
-    the next line before the coordinates appear, so we read entry by entry.
-    """
     rigs = []
     entries = re.split(r"\n\s*(?=(?:\(NEW POSITION\)\s*)?[A-Z]{1,4}\.\s)", text)
     for entry in entries:
@@ -72,35 +91,31 @@ def parse_rigs(text):
         name_part = re.sub(r"^\s*[A-Z]{1,4}\.\s*", "", name_part)
         name_part = re.sub(r"\(NEW POSITION\)", "", name_part)
         name = " ".join(name_part.split()).strip()
-        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3))
-        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), m.group(6)))
+        lat = dms_to_decimal(m.group(1), m.group(2), None, m.group(3))
+        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), None, m.group(6)))
         if name:
             rigs.append((name, [lon, lat]))
     return rigs
 
 
-def split_warnings(text):
-    """Split the full file into individual warnings, keyed by their header."""
+def split_warnings_nga(text):
     matches = list(HEADER_RE.finditer(text))
     warnings = []
     for i, m in enumerate(matches):
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        block = text[start:end]
         warnings.append({
             "navarea": m.group(1),
             "number": m.group(2),
-            "text": block,
+            "text": text[start:end],
         })
     return warnings
 
 
-def build_features(warning):
-    """Turn one warning into one or more GeoJSON features."""
+def build_features_nga(warning):
     text = warning["text"]
     label = f"NAVAREA {warning['navarea']} {warning['number']}"
 
-    # Rig lists: one point per rig, marked as kind "rig"
     if RIG_WORDS_RE.search(text):
         features = []
         for name, coord in parse_rigs(text):
@@ -116,29 +131,22 @@ def build_features(warning):
         if features:
             return features
 
-    coords = parse_coords(text)
+    coords = dedupe(parse_coords(text))
     if not coords:
         return []
-
-    # Remove consecutive duplicate points
-    cleaned = []
-    for c in coords:
-        if not cleaned or cleaned[-1] != c:
-            cleaned.append(c)
-    coords = cleaned
 
     is_list = len(LIST_ITEM_RE.findall(text)) >= 2
     is_area = bool(AREA_WORDS_RE.search(text))
 
     if is_list and not is_area:
-        if len(coords) == 1:
-            geometry = {"type": "Point", "coordinates": coords[0]}
-        else:
-            geometry = {"type": "MultiPoint", "coordinates": coords}
+        geometry = (
+            {"type": "Point", "coordinates": coords[0]}
+            if len(coords) == 1
+            else {"type": "MultiPoint", "coordinates": coords}
+        )
     elif len(coords) >= 3 and is_area:
-        if coords[0] != coords[-1]:
-            coords.append(coords[0])
-        geometry = {"type": "Polygon", "coordinates": [coords]}
+        ring = coords + [coords[0]] if coords[0] != coords[-1] else coords
+        geometry = {"type": "Polygon", "coordinates": [ring]}
     elif len(coords) == 1:
         geometry = {"type": "Point", "coordinates": coords[0]}
     else:
@@ -151,18 +159,96 @@ def build_features(warning):
     }]
 
 
-def fetch(url):
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+# ---------- JCG (XI) ----------
+def strip_html(fragment):
+    """Turn an HTML fragment into plain text with line breaks."""
+    text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
+def split_messages_jcg(page):
+    """Return a list of dicts (number, date, text) for each JCG message on the page."""
+    matches = list(JCG_MSG_RE.finditer(page))
+    messages = []
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(page)
+        body_html = page[m.end():end]
+        body_html = re.split(r"<hr", body_html, flags=re.IGNORECASE)[0]
+        messages.append({
+            "number": m.group(1),
+            "date": m.group(2),
+            "text": strip_html(body_html),
+        })
+    return messages
+
+
+def jcg_coords(text):
+    points = []
+    for m in JCG_COORD_RE.finditer(text):
+        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3), m.group(4))
+        lon = wrap_lon(dms_to_decimal(m.group(5), m.group(6), m.group(7), m.group(8)))
+        points.append([lon, lat])
+    return dedupe(points)
+
+
+def build_features_jcg(msg):
+    text = msg["text"]
+    label = f"NAVAREA XI NO.{msg['number']}"
+
+    # Cancellation-only messages are not plotted
+    if CANCEL_ONLY_RE.search(text) and not JCG_COORD_RE.search(text):
+        return []
+
+    coords = jcg_coords(text)
+    if not coords:
+        return []
+
+    # Radius warning (volcano): a point, with the radius kept in properties
+    radius_m = RADIUS_RE.search(text)
+    if radius_m and VOLCANO_RE.search(text):
+        return [{
+            "type": "Feature",
+            "properties": {
+                "label": label,
+                "text": text,
+                "kind": "warning",
+                "radius_miles": float(radius_m.group(1)),
+            },
+            "geometry": {"type": "Point", "coordinates": coords[0]},
+        }]
+
+    # Areas: "AREA BOUNDED BY" or "LINE JOINING" become a polygon
+    if re.search(r"AREA BOUNDED BY|LINE JOINING", text, re.IGNORECASE) and len(coords) >= 3:
+        ring = coords + [coords[0]] if coords[0] != coords[-1] else coords
+        geometry = {"type": "Polygon", "coordinates": [ring]}
+    elif len(coords) == 1:
+        geometry = {"type": "Point", "coordinates": coords[0]}
+    else:
+        geometry = {"type": "MultiPoint", "coordinates": coords}
+
+    return [{
+        "type": "Feature",
+        "properties": {"label": label, "text": text, "kind": "warning"},
+        "geometry": geometry,
+    }]
+
+
+# ---------- main ----------
 def main():
     features = []
-    for url in SOURCES:
-        print(f"Fetching {url}")
-        text = fetch(url)
-        for warning in split_warnings(text):
-            features.extend(build_features(warning))
+    for src in SOURCES:
+        print(f"Fetching NAVAREA {src['name']}: {src['url']}")
+        page = fetch(src["url"])
+
+        if src["type"] == "nga_text":
+            for warning in split_warnings_nga(page):
+                features.extend(build_features_nga(warning))
+
+        elif src["type"] == "jcg_html":
+            for msg in split_messages_jcg(page):
+                features.extend(build_features_jcg(msg))
 
     geojson = {"type": "FeatureCollection", "features": features}
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
