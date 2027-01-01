@@ -20,10 +20,13 @@ COORD_RE = re.compile(
 HEADER_RE = re.compile(r"^NAVAREA\s+([IVXL]+)\s+(\d+/\d+)", re.MULTILINE)
 
 # Matches a lettered list item at the start of a line, e.g. "   A. PT REYES 37-55.00N ..."
-LIST_ITEM_RE = re.compile(r"^\s*[A-Z]\.\s", re.MULTILINE)
+LIST_ITEM_RE = re.compile(r"^\s*[A-Z]{1,4}\.\s", re.MULTILINE)
 
 # Words that signal the coordinates describe an area boundary
 AREA_WORDS_RE = re.compile(r"\b(BOUND BY|BOUNDED BY|WITHIN|IN AREA|AREA BOUND)\b", re.IGNORECASE)
+
+# Words that signal a mobile offshore drilling unit (rig) list
+RIG_WORDS_RE = re.compile(r"MOBILE OFFSHORE DRILLING UNIT|\bMODU\b", re.IGNORECASE)
 
 
 def dms_to_decimal(deg, minutes, hemi):
@@ -53,6 +56,29 @@ def parse_coords(text):
     return points
 
 
+def parse_rigs(text):
+    """Return a list of (name, [lon, lat]) for each rig in a MODU list.
+
+    Each rig entry starts with a lettered item, and its name may wrap onto
+    the next line before the coordinates appear, so we read entry by entry.
+    """
+    rigs = []
+    entries = re.split(r"\n\s*(?=(?:\(NEW POSITION\)\s*)?[A-Z]{1,4}\.\s)", text)
+    for entry in entries:
+        m = COORD_RE.search(entry)
+        if not m:
+            continue
+        name_part = entry[: m.start()]
+        name_part = re.sub(r"^\s*[A-Z]{1,4}\.\s*", "", name_part)
+        name_part = re.sub(r"\(NEW POSITION\)", "", name_part)
+        name = " ".join(name_part.split()).strip()
+        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3))
+        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), m.group(6)))
+        if name:
+            rigs.append((name, [lon, lat]))
+    return rigs
+
+
 def split_warnings(text):
     """Split the full file into individual warnings, keyed by their header."""
     matches = list(HEADER_RE.finditer(text))
@@ -69,13 +95,30 @@ def split_warnings(text):
     return warnings
 
 
-def build_feature(warning):
-    """Turn one warning into a GeoJSON feature (Polygon, MultiPoint or Point)."""
+def build_features(warning):
+    """Turn one warning into one or more GeoJSON features."""
     text = warning["text"]
-    coords = parse_coords(text)
     label = f"NAVAREA {warning['navarea']} {warning['number']}"
+
+    # Rig lists: one point per rig, marked as kind "rig"
+    if RIG_WORDS_RE.search(text):
+        features = []
+        for name, coord in parse_rigs(text):
+            features.append({
+                "type": "Feature",
+                "properties": {
+                    "label": f"{name} ({label})",
+                    "text": f"{name}\n{label}",
+                    "kind": "rig",
+                },
+                "geometry": {"type": "Point", "coordinates": coord},
+            })
+        if features:
+            return features
+
+    coords = parse_coords(text)
     if not coords:
-        return None
+        return []
 
     # Remove consecutive duplicate points
     cleaned = []
@@ -88,13 +131,11 @@ def build_feature(warning):
     is_area = bool(AREA_WORDS_RE.search(text))
 
     if is_list and not is_area:
-        # Separate facilities: one pin each
         if len(coords) == 1:
             geometry = {"type": "Point", "coordinates": coords[0]}
         else:
             geometry = {"type": "MultiPoint", "coordinates": coords}
-    elif len(coords) >= 3 and (is_area or not is_list):
-        # Area boundary: close the ring
+    elif len(coords) >= 3 and is_area:
         if coords[0] != coords[-1]:
             coords.append(coords[0])
         geometry = {"type": "Polygon", "coordinates": [coords]}
@@ -103,11 +144,11 @@ def build_feature(warning):
     else:
         geometry = {"type": "MultiPoint", "coordinates": coords}
 
-    return {
+    return [{
         "type": "Feature",
-        "properties": {"label": label, "text": text.strip()},
+        "properties": {"label": label, "text": text.strip(), "kind": "warning"},
         "geometry": geometry,
-    }
+    }]
 
 
 def fetch(url):
@@ -121,9 +162,7 @@ def main():
         print(f"Fetching {url}")
         text = fetch(url)
         for warning in split_warnings(text):
-            feature = build_feature(warning)
-            if feature:
-                features.append(feature)
+            features.extend(build_features(warning))
 
     geojson = {"type": "FeatureCollection", "features": features}
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
