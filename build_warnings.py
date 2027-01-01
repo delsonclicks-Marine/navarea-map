@@ -250,8 +250,8 @@ def main():
             msgs = split_messages_jcg(page)
             print(f"NAVAREA XI: page length {len(page)}, messages found {len(msgs)}")
             if not msgs:
-                print("First 500 characters of page:")
-                print(page[:500])
+                print("Full page content:")
+                print(page)
                 raise SystemExit("NAVAREA XI returned no messages")
             for msg in msgs:
                 features.extend(build_features_jcg(msg))
@@ -260,6 +260,7 @@ def main():
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(geojson, f, indent=2)
     print(f"Wrote {len(features)} features to {OUTPUT_FILE}")
+
 
 if __name__ == "__main__":
     main()
