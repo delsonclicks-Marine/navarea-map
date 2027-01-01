@@ -1,46 +1,50 @@
 import os
 import re
 import json
-import math
-import html
 import urllib.request
+from fetch_xi import fetch_xi_current
 
 # Sources to start with. Add more NAVAREA URLs to this list later.
 SOURCES = [
-    {"name": "IV", "url": "https://msi.nga.mil/apology_objects/DailyMemIV.txt", "type": "nga_text"},
-    {"name": "XII", "url": "https://msi.nga.mil/apology_objects/DailyMemXII.txt", "type": "nga_text"},
-    {"name": "XI", "url": "https://www1.kaiho.mlit.go.jp/TUHO/keiho/cgi//disp_warnings.cgi", "type": "jcg_html"},
+    'https://msi.nga.mil/apology_objects/DailyMemIV.txt',
+    'https://msi.nga.mil/apology_objects/DailyMemXII.txt',
 ]
 
-OUTPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "warnings.geojson")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_FILE = os.path.join(BASE_DIR, "warnings.geojson")
+JAPAN_FILE = os.path.join(BASE_DIR, "navarea11_japan.html")
 
-# ---------- NGA (IV, XII) patterns ----------
+# Matches coordinates like 49-25N 054-00W or 10-11.10N 075-45.10W
 COORD_RE = re.compile(
     r"(\d{1,2})-(\d{2}(?:\.\d+)?)([NS])\s+(\d{1,3})-(\d{2}(?:\.\d+)?)([EW])"
 )
-HEADER_RE = re.compile(r"^NAVAREA\s+([IVXL]+)\s+(\d+/\d+)", re.MULTILINE)
-LIST_ITEM_RE = re.compile(r"^\s*[A-Z]{1,4}\.\s", re.MULTILINE)
-AREA_WORDS_RE = re.compile(r"\b(BOUND BY|BOUNDED BY|WITHIN|IN AREA|AREA BOUND)\b", re.IGNORECASE)
-RIG_WORDS_RE = re.compile(r"MOBILE OFFSHORE DRILLING UNIT|\bMODU\b", re.IGNORECASE)
 
-# ---------- JCG (NAVAREA XI) patterns ----------
-# Matches DMS (28-15-15N), DM (15-03N), with optional decimal parts
-JCG_COORD_RE = re.compile(
+# Matches a warning header such as "NAVAREA IV 2064/26" or "NAVAREA XII 915/26"
+HEADER_RE = re.compile(r"^NAVAREA\s+([IVXL]+)\s+(\d+/\d+)", re.MULTILINE)
+
+# Japan header: "NO.26-0568 Date:2026/12/31 12 UTC" (tolerates spaces and odd characters)
+JAPAN_HEADER_RE = re.compile(
+    r"NO\.\s*(\d{2}-\d{4})\s*Date\s*:\s*(\d{4}/\d{2}/\d{2})"
+)
+
+# Japan coordinates: deg-min or deg-min-sec, with N/S and E/W
+JAPAN_COORD_RE = re.compile(
     r"(\d{1,2})-(\d{1,2}(?:\.\d+)?)(?:-(\d{1,2}(?:\.\d+)?))?([NS])\s+"
     r"(\d{1,3})-(\d{1,2}(?:\.\d+)?)(?:-(\d{1,2}(?:\.\d+)?))?([EW])"
 )
-JCG_MSG_RE = re.compile(
-    r"<STRONG>\s*NO\.(\d{2}-\d{4})\s+Date:(\d{4}/\d{2}/\d{2})\s+\d{2} UTC\s*</STRONG>",
-    re.IGNORECASE | re.DOTALL,
-)
-RADIUS_RE = re.compile(r"RADIUS OF\s+([\d.]+)\s+MILES", re.IGNORECASE)
-VOLCANO_RE = re.compile(r"VOLCANO NAME:", re.IGNORECASE)
-CANCEL_ONLY_RE = re.compile(r"^\s*CANCEL\b", re.IGNORECASE | re.MULTILINE)
 
 
-# ---------- helpers ----------
-def dms_to_decimal(deg, minutes, seconds, hemi):
-    value = float(deg) + float(minutes) / 60.0
+def dms_to_decimal(deg, minutes, hemi):
+    """Convert degrees and minutes (decimal minutes allowed) to a signed decimal."""
+    value = int(deg) + float(minutes) / 60.0
+    if hemi in ("S", "W"):
+        value = -value
+    return round(value, 5)
+
+
+def dms3_to_decimal(deg, minutes, seconds, hemi):
+    """Convert degrees, minutes and seconds to a signed decimal."""
+    value = int(deg) + float(minutes) / 60.0
     if seconds is not None:
         value += float(seconds) / 3600.0
     if hemi in ("S", "W"):
@@ -48,222 +52,146 @@ def dms_to_decimal(deg, minutes, seconds, hemi):
     return round(value, 5)
 
 
-def wrap_lon(lon):
-    while lon > 180:
-        lon -= 360
-    while lon < -180:
-        lon += 360
-    return round(lon, 5)
-
-
-def dedupe(points):
-    cleaned = []
-    for c in points:
-        if not cleaned or cleaned[-1] != c:
-            cleaned.append(c)
-    return cleaned
-
-
-def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", errors="replace")
-
-
-# ---------- NGA (IV, XII) ----------
 def parse_coords(text):
+    """Return a list of [lon, lat] pairs found in the text, in order (NGA format)."""
     points = []
     for m in COORD_RE.finditer(text):
-        lat = dms_to_decimal(m.group(1), m.group(2), None, m.group(3))
-        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), None, m.group(6)))
+        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3))
+        lon = dms_to_decimal(m.group(4), m.group(5), m.group(6))
         points.append([lon, lat])
     return points
 
 
-def parse_rigs(text):
-    rigs = []
-    entries = re.split(r"\n\s*(?=(?:\(NEW POSITION\)\s*)?[A-Z]{1,4}\.\s)", text)
-    for entry in entries:
-        m = COORD_RE.search(entry)
-        if not m:
-            continue
-        name_part = entry[: m.start()]
-        name_part = re.sub(r"^\s*[A-Z]{1,4}\.\s*", "", name_part)
-        name_part = re.sub(r"\(NEW POSITION\)", "", name_part)
-        name = " ".join(name_part.split()).strip()
-        lat = dms_to_decimal(m.group(1), m.group(2), None, m.group(3))
-        lon = wrap_lon(dms_to_decimal(m.group(4), m.group(5), None, m.group(6)))
-        if name:
-            rigs.append((name, [lon, lat]))
-    return rigs
+def parse_japan_coords(text):
+    """Return a list of [lon, lat] pairs found in a NAVAREA XI block."""
+    points = []
+    for m in JAPAN_COORD_RE.finditer(text):
+        lat = dms3_to_decimal(m.group(1), m.group(2), m.group(3), m.group(4))
+        lon = dms3_to_decimal(m.group(5), m.group(6), m.group(7), m.group(8))
+        points.append([lon, lat])
+    return points
 
 
-def split_warnings_nga(text):
+def split_warnings(text):
+    """Split the full NGA file into individual warnings, keyed by their header."""
     matches = list(HEADER_RE.finditer(text))
     warnings = []
     for i, m in enumerate(matches):
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        block = text[start:end]
         warnings.append({
             "navarea": m.group(1),
             "number": m.group(2),
-            "text": text[start:end],
+            "text": block,
         })
     return warnings
 
 
-def build_features_nga(warning):
-    text = warning["text"]
-    label = f"NAVAREA {warning['navarea']} {warning['number']}"
-
-    if RIG_WORDS_RE.search(text):
-        features = []
-        for name, coord in parse_rigs(text):
-            features.append({
-                "type": "Feature",
-                "properties": {
-                    "label": f"{name} ({label})",
-                    "text": f"{name}\n{label}",
-                    "kind": "rig",
-                },
-                "geometry": {"type": "Point", "coordinates": coord},
-            })
-        if features:
-            return features
-
-    coords = dedupe(parse_coords(text))
-    if not coords:
-        return []
-
-    is_list = len(LIST_ITEM_RE.findall(text)) >= 2
-    is_area = bool(AREA_WORDS_RE.search(text))
-
-    if is_list and not is_area:
-        geometry = (
-            {"type": "Point", "coordinates": coords[0]}
-            if len(coords) == 1
-            else {"type": "MultiPoint", "coordinates": coords}
-        )
-    elif len(coords) >= 3 and is_area:
-        ring = coords + [coords[0]] if coords[0] != coords[-1] else coords
-        geometry = {"type": "Polygon", "coordinates": [ring]}
-    elif len(coords) == 1:
-        geometry = {"type": "Point", "coordinates": coords[0]}
-    else:
-        geometry = {"type": "MultiPoint", "coordinates": coords}
-
-    return [{
-        "type": "Feature",
-        "properties": {"label": label, "text": text.strip(), "kind": "warning"},
-        "geometry": geometry,
-    }]
+def clean_japan_text(html):
+    """Normalise the Japan file: strip HTML tags and non-breaking or hidden characters."""
+    text = re.sub(r"<[^>]+>", "\n", html)
+    text = text.replace("\xa0", " ").replace("\u200b", "").replace("\u200c", "")
+    text = text.replace("\u200d", "").replace("\ufeff", "")
+    return text
 
 
-# ---------- JCG (XI) ----------
-def strip_html(fragment):
-    """Turn an HTML fragment into plain text with line breaks."""
-    text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = html.unescape(text)
-    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
-
-
-def split_messages_jcg(page):
-    """Return a list of dicts (number, date, text) for each JCG message on the page."""
-    matches = list(JCG_MSG_RE.finditer(page))
-    messages = []
+def split_japan_warnings(html):
+    """Split the NAVAREA XI page into individual warnings."""
+    text = clean_japan_text(html)
+    matches = list(JAPAN_HEADER_RE.finditer(text))
+    print(f"  Japan headers found: {len(matches)}")
+    warnings = []
     for i, m in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(page)
-        body_html = page[m.end():end]
-        body_html = re.split(r"<hr", body_html, flags=re.IGNORECASE)[0]
-        messages.append({
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        block = text[start:end]
+        warnings.append({
+            "navarea": "XI",
             "number": m.group(1),
             "date": m.group(2),
-            "text": strip_html(body_html),
+            "text": block,
         })
-    return messages
+    return warnings
 
 
-def jcg_coords(text):
-    points = []
-    for m in JCG_COORD_RE.finditer(text):
-        lat = dms_to_decimal(m.group(1), m.group(2), m.group(3), m.group(4))
-        lon = wrap_lon(dms_to_decimal(m.group(5), m.group(6), m.group(7), m.group(8)))
-        points.append([lon, lat])
-    return dedupe(points)
-
-
-def build_features_jcg(msg):
-    text = msg["text"]
-    label = f"NAVAREA XI NO.{msg['number']}"
-
-    # Cancellation-only messages are not plotted
-    if CANCEL_ONLY_RE.search(text) and not JCG_COORD_RE.search(text):
-        return []
-
-    coords = jcg_coords(text)
+def build_feature(warning, coords_fn=parse_coords):
+    """Turn one warning into a GeoJSON feature (polygon or point)."""
+    coords = coords_fn(warning["text"])
+    label = f"NAVAREA {warning['navarea']} {warning['number']}"
     if not coords:
-        return []
+        return None
 
-    # Radius warning (volcano): a point, with the radius kept in properties
-    radius_m = RADIUS_RE.search(text)
-    if radius_m and VOLCANO_RE.search(text):
-        return [{
-            "type": "Feature",
-            "properties": {
-                "label": label,
-                "text": text,
-                "kind": "warning",
-                "radius_miles": float(radius_m.group(1)),
-            },
-            "geometry": {"type": "Point", "coordinates": coords[0]},
-        }]
+    # Remove consecutive duplicate points
+    cleaned = []
+    for c in coords:
+        if not cleaned or cleaned[-1] != c:
+            cleaned.append(c)
+    coords = cleaned
 
-    # Areas: "AREA BOUNDED BY" or "LINE JOINING" become a polygon
-    if re.search(r"AREA BOUNDED BY|LINE JOINING", text, re.IGNORECASE) and len(coords) >= 3:
-        ring = coords + [coords[0]] if coords[0] != coords[-1] else coords
-        geometry = {"type": "Polygon", "coordinates": [ring]}
-    elif len(coords) == 1:
-        geometry = {"type": "Point", "coordinates": coords[0]}
+    if len(coords) >= 3:
+        # Close the ring if it isn't already closed
+        if coords[0] != coords[-1]:
+            coords.append(coords[0])
+        geometry = {"type": "Polygon", "coordinates": [coords]}
     else:
-        geometry = {"type": "MultiPoint", "coordinates": coords}
+        geometry = {"type": "Point", "coordinates": coords[0]}
 
-    return [{
+    props = {"label": label, "text": warning["text"].strip()}
+    if "date" in warning:
+        props["date"] = warning["date"]
+
+    return {
         "type": "Feature",
-        "properties": {"label": label, "text": text, "kind": "warning"},
+        "properties": props,
         "geometry": geometry,
-    }]
+    }
 
-def load_existing_xi():
-    """Return XI features uploaded from the PC (xi.geojson)."""
-    try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xi.geojson")
-        with open(path, encoding="utf-8") as f:
-            return json.load(f).get("features", [])
-    except Exception:
-        return []
 
-# ---------- main ----------
+def fetch(url):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Upgrade-Insecure-Requests": "1",
+        "Referer": "https://www1.kaiho.mlit.go.jp/TUHO/keiho/navarea11_en.html",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            import gzip
+            raw = gzip.decompress(raw)
+        return raw.decode("utf-8", errors="replace")
+
+
 def main():
     features = []
-    for src in SOURCES:
-        print(f"Fetching NAVAREA {src['name']}: {src['url']}")
-        page = fetch(src["url"])
 
-        if src["type"] == "nga_text":
-            for warning in split_warnings_nga(page):
-                features.extend(build_features_nga(warning))
+    # NGA sources
+    for url in SOURCES:
+        print(f"Fetching {url}")
+        text = fetch(url)
+        for warning in split_warnings(text):
+            feature = build_feature(warning)
+            if feature:
+                features.append(feature)
 
-        elif src["type"] == "jcg_html":
-            msgs = split_messages_jcg(page)
-            print(f"NAVAREA XI: page length {len(page)}, messages found {len(msgs)}")
-            if not msgs:
-                kept = load_existing_xi()
-                print(f"NAVAREA XI: blank page, using {len(kept)} features from xi.geojson")
-                features.extend(kept)
-                continue
-            for msg in msgs:
-                features.extend(build_features_jcg(msg))
+    # NAVAREA XI (Japan): fetch, save the separate file, and add its warnings to the map
+    print("Fetching NAVAREA XI (Japan)")
+    japan_html = fetch_xi_current()
+    with open(JAPAN_FILE, "w", encoding="utf-8") as f:
+        f.write(japan_html)
+    print(f"Japan XI file updated: {len(japan_html)} characters -> {JAPAN_FILE}")
+
+    japan_count = 0
+    for warning in split_japan_warnings(japan_html):
+        feature = build_feature(warning, coords_fn=parse_japan_coords)
+        if feature:
+            features.append(feature)
+            japan_count += 1
+    print(f"Added {japan_count} NAVAREA XI features")
 
     geojson = {"type": "FeatureCollection", "features": features}
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
