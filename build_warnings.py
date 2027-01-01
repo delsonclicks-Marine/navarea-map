@@ -247,14 +247,19 @@ def main():
                 features.extend(build_features_nga(warning))
 
         elif src["type"] == "jcg_html":
-            for msg in split_messages_jcg(page):
+            msgs = split_messages_jcg(page)
+            print(f"NAVAREA XI: page length {len(page)}, messages found {len(msgs)}")
+            if not msgs:
+                print("First 500 characters of page:")
+                print(page[:500])
+                raise SystemExit("NAVAREA XI returned no messages")
+            for msg in msgs:
                 features.extend(build_features_jcg(msg))
 
     geojson = {"type": "FeatureCollection", "features": features}
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(geojson, f, indent=2)
     print(f"Wrote {len(features)} features to {OUTPUT_FILE}")
-
 
 if __name__ == "__main__":
     main()
