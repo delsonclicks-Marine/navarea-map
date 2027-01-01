@@ -28,11 +28,13 @@
     }).addTo(map);
 
     const areaLayer = L.featureGroup().addTo(map);
+    const rigLayer = L.featureGroup().addTo(map);
 
     // ---- Pin icons ----
-    const COLORS = { area: "#1e6fd9", point: "#2e9e44" };
+    const COLORS = { area: "#1e6fd9", point: "#2e9e44", rig: "#e67e22" };
     const SIZES = { small: [16, 24], large: [28, 42] };
 
+    // Warning pins: teardrop shape
     function makeIcon(kind, sizeName) {
       const [w, h] = SIZES[sizeName];
       const color = COLORS[kind];
@@ -48,6 +50,21 @@
         iconAnchor: [w / 2, h],
         popupAnchor: [0, -h],
         tooltipAnchor: [w / 2, -h / 2],
+      });
+    }
+
+    // Rig pins: diamond shape, smaller
+    function makeRigIcon() {
+      const s = 12;
+      const svg =
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${s * 2}" height="${s * 2}" viewBox="0 0 24 24">` +
+        `<path d="M12 1 L23 12 L12 23 L1 12 Z" fill="${COLORS.rig}" stroke="#ffffff" stroke-width="1.5"/></svg>`;
+      return L.divIcon({
+        className: "pin-icon",
+        html: svg,
+        iconSize: [s * 2, s * 2],
+        iconAnchor: [s, s],
+        tooltipAnchor: [s, 0],
       });
     }
 
@@ -101,17 +118,43 @@
       });
     }
 
-    map.on("popupclose", () => areaLayer.clearLayers());
+    // Show rig pins (they are hidden until a warning pin is clicked)
+    function showRigs(rigFeatures) {
+      rigLayer.clearLayers();
+      rigFeatures.forEach((feature) => {
+        const p = feature.properties;
+        const pos = L.latLng(feature.geometry.coordinates[1], feature.geometry.coordinates[0]);
+        const marker = L.marker(pos, { icon: makeRigIcon() });
+        marker.bindTooltip(p.label);
+        rigLayer.addLayer(marker);
+      });
+    }
+
+    function clearRigs() {
+      rigLayer.clearLayers();
+    }
 
     // ---- Load warnings ----
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
       .then((data) => {
         const allPositions = [];
+        const rigFeatures = data.features.filter((f) => f.properties.kind === "rig");
+        const warningFeatures = data.features.filter((f) => f.properties.kind !== "rig");
 
-        data.features.forEach((feature) => {
+        // Rigs are grouped by their NAVAREA message, so each message's rigs
+        // appear together when its warning pin is clicked
+        const rigsByLabel = {};
+        rigFeatures.forEach((f) => {
+          const key = f.properties.label.match(/\(NAVAREA [^)]+\)$/)?.[0] || "";
+          (rigsByLabel[key] = rigsByLabel[key] || []).push(f);
+        });
+
+        warningFeatures.forEach((feature) => {
           const p = feature.properties;
           const kind = feature.geometry.type === "Polygon" ? "area" : "point";
+          const messageKey = "(" + p.label + ")";
+          const relatedRigs = rigsByLabel[messageKey] || [];
 
           const box = document.createElement("div");
           const title = document.createElement("b");
@@ -128,7 +171,6 @@
             marker.bindTooltip(p.label);
             marker.bindPopup(box, { maxWidth: 400 });
 
-            // Grow when opened (the previously open pin closes first and shrinks)
             marker.on("popupopen", () => {
               marker.setIcon(makeIcon(kind, "large"));
               marker.setZIndexOffset(1000);
@@ -137,11 +179,14 @@
               } catch (err) {
                 console.error("Could not draw area for", p.label, err);
               }
+              showRigs(relatedRigs);
             });
 
             marker.on("popupclose", () => {
               marker.setIcon(makeIcon(kind, "small"));
               marker.setZIndexOffset(0);
+              areaLayer.clearLayers();
+              clearRigs();
             });
 
             allPositions.push(pos);
