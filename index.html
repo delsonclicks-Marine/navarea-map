@@ -7,13 +7,15 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <style>
     html, body, #map { height: 100%; margin: 0; }
+    #ver { position: absolute; left: 8px; bottom: 8px; z-index: 1000;
+           background: #fff; padding: 2px 6px; font: 12px sans-serif; border-radius: 3px; }
   </style>
 </head>
 <body>
   <div id="map"></div>
+  <div id="ver">v3</div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    // Single, non-repeating world map
     const map = L.map("map", {
       minZoom: 2,
       maxBounds: [[-85, -180], [85, 180]],
@@ -26,16 +28,10 @@
       bounds: [[-85, -180], [85, 180]],
     }).addTo(map);
 
-    const pinLayer = L.layerGroup().addTo(map);
-    const areaLayer = L.layerGroup().addTo(map);
-
-    // Clicking empty map clears the drawn area
-    map.on("click", () => areaLayer.clearLayers());
+    const areaLayer = L.featureGroup().addTo(map);
 
     // GeoJSON [lon, lat] -> Leaflet [lat, lon]
-    function toLatLngs(ring) {
-      return ring.map((c) => [c[1], c[0]]);
-    }
+    const toLatLngs = (ring) => ring.map((c) => [c[1], c[0]]);
 
     function pinPosition(feature) {
       const g = feature.geometry;
@@ -54,11 +50,10 @@
         interactive: false,
       });
       areaLayer.addLayer(poly);
-      poly.bindTooltip(feature.properties.label, {
-        permanent: true,
-        direction: "center",
-      }).openTooltip();
     }
+
+    // Draw the area when a popup opens, remove it when the popup closes
+    map.on("popupclose", () => areaLayer.clearLayers());
 
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
@@ -67,8 +62,7 @@
 
         data.features.forEach((feature) => {
           const p = feature.properties;
-          const marker = L.marker(pinPosition(feature));
-
+          const marker = L.marker(pinPosition(feature)).addTo(map);
           marker.bindTooltip(p.label);
 
           const box = document.createElement("div");
@@ -82,7 +76,7 @@
           box.append(title, pre);
           marker.bindPopup(box, { maxWidth: 400 });
 
-          marker.on("click", () => {
+          marker.on("popupopen", () => {
             try {
               drawArea(feature);
             } catch (err) {
@@ -90,13 +84,10 @@
             }
           });
 
-          pinLayer.addLayer(marker);
           positions.push(marker.getLatLng());
         });
 
-        if (positions.length) {
-          map.fitBounds(L.latLngBounds(positions).pad(0.1));
-        }
+        if (positions.length) map.fitBounds(L.latLngBounds(positions).pad(0.1));
       })
       .catch((err) => console.error("Could not load warnings.geojson", err));
   </script>
