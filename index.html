@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NAVAREA Warnings</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    html, body, #map { height: 100%; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const map = L.map("map").setView([45, -40], 3);
+
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap contributors",
+    }).addTo(map);
+
+    // Load the latest warnings each time the page opens
+    fetch("warnings.geojson?t=" + Date.now())
+      .then((r) => r.json())
+      .then((data) => {
+        const layer = L.geoJSON(data, {
+          style: { color: "#d62828", weight: 2, fillOpacity: 0.25 },
+          pointToLayer: (feature, latlng) =>
+            L.circleMarker(latlng, { radius: 6, color: "#d62828", fillOpacity: 0.8 }),
+          onEachFeature: (feature, layer) => {
+            const p = feature.properties;
+            layer.bindTooltip(p.label, { permanent: true, direction: "center", className: "warning-label" });
+            layer.bindPopup(`<b>${p.label}</b><br><pre style="white-space:pre-wrap">${p.text}</pre>`);
+          },
+        }).addTo(map);
+
+        map.fitBounds(layer.getBounds());
+      })
+      .catch((err) => console.error("Could not load warnings.geojson", err));
+  </script>
+</body>
+</html>
