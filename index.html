@@ -19,22 +19,60 @@
       attribution: "&copy; OpenStreetMap contributors",
     }).addTo(map);
 
-    // Load the latest warnings each time the page opens
+    const pinLayer = L.layerGroup().addTo(map);   // all pins
+    const areaLayer = L.layerGroup().addTo(map);  // the selected warning's area
+
+    // Clicking empty map clears the selected area
+    map.on("click", () => areaLayer.clearLayers());
+
+    // Pin position: the point itself, or the centre of the area's bounds
+    function pinPosition(feature) {
+      const g = feature.geometry;
+      if (g.type === "Point") return L.latLng(g.coordinates[1], g.coordinates[0]);
+      return L.geoJSON(feature).getBounds().getCenter();
+    }
+
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
       .then((data) => {
-        const layer = L.geoJSON(data, {
-          style: { color: "#d62828", weight: 2, fillOpacity: 0.25 },
-          pointToLayer: (feature, latlng) =>
-            L.circleMarker(latlng, { radius: 6, color: "#d62828", fillOpacity: 0.8 }),
-          onEachFeature: (feature, layer) => {
-            const p = feature.properties;
-            layer.bindTooltip(p.label, { permanent: true, direction: "center", className: "warning-label" });
-            layer.bindPopup(`<b>${p.label}</b><br><pre style="white-space:pre-wrap">${p.text}</pre>`);
-          },
-        }).addTo(map);
+        const pins = [];
 
-        map.fitBounds(layer.getBounds());
+        data.features.forEach((feature) => {
+          const p = feature.properties;
+          const marker = L.marker(pinPosition(feature));
+
+          // Label only on hover, to keep the map clean
+          marker.bindTooltip(p.label);
+
+          // Popup with the full warning text (built as text, so it is safe)
+          const box = document.createElement("div");
+          const title = document.createElement("b");
+          title.textContent = p.label;
+          const pre = document.createElement("pre");
+          pre.style.whiteSpace = "pre-wrap";
+          pre.style.maxHeight = "250px";
+          pre.style.overflow = "auto";
+          pre.textContent = p.text;
+          box.append(title, pre);
+          marker.bindPopup(box, { maxWidth: 400 });
+
+          marker.on("click", () => {
+            areaLayer.clearLayers();
+            // Draw the area only for polygons (points already have their pin)
+            if (feature.geometry.type === "Polygon") {
+              const area = L.geoJSON(feature, {
+                style: { color: "#d62828", weight: 2, fillOpacity: 0.25 },
+              });
+              area.bindTooltip(p.label, { permanent: true, direction: "center" });
+              areaLayer.addLayer(area);
+            }
+          });
+
+          pinLayer.addLayer(marker);
+          pins.push(marker.getLatLng());
+        });
+
+        if (pins.length) map.fitBounds(L.latLngBounds(pins).pad(0.1));
       })
       .catch((err) => console.error("Could not load warnings.geojson", err));
   </script>
