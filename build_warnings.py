@@ -234,6 +234,14 @@ def build_features_jcg(msg):
         "geometry": geometry,
     }]
 
+def load_existing_xi():
+    """Return XI features uploaded from the PC (xi.geojson)."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xi.geojson")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("features", [])
+    except Exception:
+        return []
 
 # ---------- main ----------
 def main():
@@ -250,9 +258,9 @@ def main():
             msgs = split_messages_jcg(page)
             print(f"NAVAREA XI: page length {len(page)}, messages found {len(msgs)}")
             if not msgs:
-                print("Full page content:")
-                print(page)
-                print("NAVAREA XI skipped: no messages returned")
+                kept = load_existing_xi()
+                print(f"NAVAREA XI: blank page, using {len(kept)} features from xi.geojson")
+                features.extend(kept)
                 continue
             for msg in msgs:
                 features.extend(build_features_jcg(msg))
