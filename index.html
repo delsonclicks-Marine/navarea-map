@@ -9,10 +9,18 @@
     html, body, #map { height: 100%; margin: 0; }
     .pin-icon { background: none; border: none; }
     .pin-icon svg { display: block; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.4)); }
+    #rigBtn {
+      position: absolute; top: 10px; right: 10px; z-index: 1000;
+      padding: 8px 12px; font: 14px sans-serif;
+      background: #fff; border: 1px solid #888; border-radius: 4px;
+      cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    }
+    #rigBtn.active { background: #e67e22; color: #fff; border-color: #e67e22; }
   </style>
 </head>
 <body>
   <div id="map"></div>
+  <button id="rigBtn">Show rig list</button>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
     const map = L.map("map", {
@@ -53,7 +61,7 @@
       });
     }
 
-    // Rig pins: diamond shape, smaller
+    // Rig pins: small orange diamond
     function makeRigIcon() {
       const s = 12;
       const svg =
@@ -118,43 +126,46 @@
       });
     }
 
-    // Show rig pins (they are hidden until a warning pin is clicked)
-    function showRigs(rigFeatures) {
+    // ---- Rig list button ----
+    let rigsVisible = false;
+    let rigFeatures = [];
+    const rigBtn = document.getElementById("rigBtn");
+
+    function drawRigs(features) {
       rigLayer.clearLayers();
-      rigFeatures.forEach((feature) => {
+      features.forEach((feature) => {
         const p = feature.properties;
-        const pos = L.latLng(feature.geometry.coordinates[1], feature.geometry.coordinates[0]);
-        const marker = L.marker(pos, { icon: makeRigIcon() });
+        const [lon, lat] = feature.geometry.coordinates;
+        const marker = L.marker([lat, lon], { icon: makeRigIcon() });
         marker.bindTooltip(p.label);
         rigLayer.addLayer(marker);
       });
     }
 
-    function clearRigs() {
-      rigLayer.clearLayers();
-    }
+    rigBtn.addEventListener("click", () => {
+      rigsVisible = !rigsVisible;
+      if (rigsVisible) {
+        drawRigs(rigFeatures);
+        rigBtn.textContent = "Hide rig list";
+        rigBtn.classList.add("active");
+      } else {
+        rigLayer.clearLayers();
+        rigBtn.textContent = "Show rig list";
+        rigBtn.classList.remove("active");
+      }
+    });
 
     // ---- Load warnings ----
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
       .then((data) => {
         const allPositions = [];
-        const rigFeatures = data.features.filter((f) => f.properties.kind === "rig");
+        rigFeatures = data.features.filter((f) => f.properties.kind === "rig");
         const warningFeatures = data.features.filter((f) => f.properties.kind !== "rig");
-
-        // Rigs are grouped by their NAVAREA message, so each message's rigs
-        // appear together when its warning pin is clicked
-        const rigsByLabel = {};
-        rigFeatures.forEach((f) => {
-          const key = f.properties.label.match(/\(NAVAREA [^)]+\)$/)?.[0] || "";
-          (rigsByLabel[key] = rigsByLabel[key] || []).push(f);
-        });
 
         warningFeatures.forEach((feature) => {
           const p = feature.properties;
           const kind = feature.geometry.type === "Polygon" ? "area" : "point";
-          const messageKey = "(" + p.label + ")";
-          const relatedRigs = rigsByLabel[messageKey] || [];
 
           const box = document.createElement("div");
           const title = document.createElement("b");
@@ -179,14 +190,12 @@
               } catch (err) {
                 console.error("Could not draw area for", p.label, err);
               }
-              showRigs(relatedRigs);
             });
 
             marker.on("popupclose", () => {
               marker.setIcon(makeIcon(kind, "small"));
               marker.setZIndexOffset(0);
               areaLayer.clearLayers();
-              clearRigs();
             });
 
             allPositions.push(pos);
