@@ -13,38 +13,64 @@
   <div id="map"></div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    const map = L.map("map").setView([45, -40], 3);
+    // Single, non-repeating world map
+    const map = L.map("map", {
+      minZoom: 2,
+      maxBounds: [[-85, -180], [85, 180]],
+      maxBoundsViscosity: 1.0,
+    }).setView([20, -40], 2);
 
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors",
+      noWrap: true,
+      bounds: [[-85, -180], [85, 180]],
     }).addTo(map);
 
-    const pinLayer = L.layerGroup().addTo(map);   // all pins
-    const areaLayer = L.layerGroup().addTo(map);  // the selected warning's area
+    const pinLayer = L.layerGroup().addTo(map);
+    const areaLayer = L.layerGroup().addTo(map);
 
-    // Clicking empty map clears the selected area
+    // Clicking empty map clears the drawn area
     map.on("click", () => areaLayer.clearLayers());
 
-    // Pin position: the point itself, or the centre of the area's bounds
+    // GeoJSON [lon, lat] -> Leaflet [lat, lon]
+    function toLatLngs(ring) {
+      return ring.map((c) => [c[1], c[0]]);
+    }
+
     function pinPosition(feature) {
       const g = feature.geometry;
       if (g.type === "Point") return L.latLng(g.coordinates[1], g.coordinates[0]);
-      return L.geoJSON(feature).getBounds().getCenter();
+      return L.latLngBounds(toLatLngs(g.coordinates[0])).getCenter();
+    }
+
+    function drawArea(feature) {
+      areaLayer.clearLayers();
+      const g = feature.geometry;
+      if (g.type !== "Polygon") return;
+      const poly = L.polygon(toLatLngs(g.coordinates[0]), {
+        color: "#d62828",
+        weight: 2,
+        fillOpacity: 0.25,
+        interactive: false,
+      });
+      areaLayer.addLayer(poly);
+      poly.bindTooltip(feature.properties.label, {
+        permanent: true,
+        direction: "center",
+      }).openTooltip();
     }
 
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
       .then((data) => {
-        const pins = [];
+        const positions = [];
 
         data.features.forEach((feature) => {
           const p = feature.properties;
           const marker = L.marker(pinPosition(feature));
 
-          // Label only on hover, to keep the map clean
           marker.bindTooltip(p.label);
 
-          // Popup with the full warning text (built as text, so it is safe)
           const box = document.createElement("div");
           const title = document.createElement("b");
           title.textContent = p.label;
@@ -57,22 +83,20 @@
           marker.bindPopup(box, { maxWidth: 400 });
 
           marker.on("click", () => {
-            areaLayer.clearLayers();
-            // Draw the area only for polygons (points already have their pin)
-            if (feature.geometry.type === "Polygon") {
-              const area = L.geoJSON(feature, {
-                style: { color: "#d62828", weight: 2, fillOpacity: 0.25 },
-              });
-              area.bindTooltip(p.label, { permanent: true, direction: "center" });
-              areaLayer.addLayer(area);
+            try {
+              drawArea(feature);
+            } catch (err) {
+              console.error("Could not draw area for", p.label, err);
             }
           });
 
           pinLayer.addLayer(marker);
-          pins.push(marker.getLatLng());
+          positions.push(marker.getLatLng());
         });
 
-        if (pins.length) map.fitBounds(L.latLngBounds(pins).pad(0.1));
+        if (positions.length) {
+          map.fitBounds(L.latLngBounds(positions).pad(0.1));
+        }
       })
       .catch((err) => console.error("Could not load warnings.geojson", err));
   </script>
