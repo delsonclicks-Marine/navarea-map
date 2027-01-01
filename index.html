@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <style>
     html, body, #map { height: 100%; margin: 0; }
+    .pin-icon { background: none; border: none; }
+    .pin-icon svg { display: block; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.4)); }
   </style>
 </head>
 <body>
@@ -27,6 +29,29 @@
 
     const areaLayer = L.featureGroup().addTo(map);
 
+    // ---- Pin icons ----
+    const COLORS = { area: "#1e6fd9", point: "#2e9e44" };
+    const SIZES = { small: [16, 24], large: [28, 42] };
+
+    function makeIcon(kind, sizeName) {
+      const [w, h] = SIZES[sizeName];
+      const color = COLORS[kind];
+      const svg =
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 24 36">` +
+        `<path d="M12 0C5.4 0 0 5.4 0 12c0 9 12 24 12 24s12-15 12-24C24 5.4 18.6 0 12 0z" ` +
+        `fill="${color}" stroke="#ffffff" stroke-width="1.5"/>` +
+        `<circle cx="12" cy="12" r="4.5" fill="#ffffff"/></svg>`;
+      return L.divIcon({
+        className: "pin-icon",
+        html: svg,
+        iconSize: [w, h],
+        iconAnchor: [w / 2, h],
+        popupAnchor: [0, -h],
+        tooltipAnchor: [w / 2, -h / 2],
+      });
+    }
+
+    // ---- Geometry helpers ----
     // GeoJSON [lon, lat] -> Leaflet [lat, lon], unwrapped across the 180 line
     function toLatLngs(ring) {
       let prev = null;
@@ -47,7 +72,6 @@
       return lon;
     }
 
-    // Returns an array of pin positions for a feature
     function pinPositions(feature) {
       const g = feature.geometry;
       if (g.type === "Point") {
@@ -56,7 +80,6 @@
       if (g.type === "MultiPoint") {
         return g.coordinates.map((c) => L.latLng(c[1], c[0]));
       }
-      // Polygon: pin at the centre of the area
       const c = L.latLngBounds(toLatLngs(g.coordinates[0])).getCenter();
       return [L.latLng(c.lat, wrapLon(c.lng))];
     }
@@ -66,7 +89,6 @@
       const g = feature.geometry;
       if (g.type !== "Polygon") return;
       const base = toLatLngs(g.coordinates[0]);
-      // Draw three copies so the part crossing the 180 line shows on both sides
       [-360, 0, 360].forEach((shift) => {
         areaLayer.addLayer(
           L.polygon(base.map(([lat, lon]) => [lat, lon + shift]), {
@@ -81,6 +103,7 @@
 
     map.on("popupclose", () => areaLayer.clearLayers());
 
+    // ---- Load warnings ----
     fetch("warnings.geojson?t=" + Date.now())
       .then((r) => r.json())
       .then((data) => {
@@ -88,6 +111,7 @@
 
         data.features.forEach((feature) => {
           const p = feature.properties;
+          const kind = feature.geometry.type === "Polygon" ? "area" : "point";
 
           const box = document.createElement("div");
           const title = document.createElement("b");
@@ -100,16 +124,26 @@
           box.append(title, pre);
 
           pinPositions(feature).forEach((pos) => {
-            const marker = L.marker(pos).addTo(map);
+            const marker = L.marker(pos, { icon: makeIcon(kind, "small") }).addTo(map);
             marker.bindTooltip(p.label);
             marker.bindPopup(box, { maxWidth: 400 });
+
+            // Grow when opened (the previously open pin closes first and shrinks)
             marker.on("popupopen", () => {
+              marker.setIcon(makeIcon(kind, "large"));
+              marker.setZIndexOffset(1000);
               try {
                 drawArea(feature);
               } catch (err) {
                 console.error("Could not draw area for", p.label, err);
               }
             });
+
+            marker.on("popupclose", () => {
+              marker.setIcon(makeIcon(kind, "small"));
+              marker.setZIndexOffset(0);
+            });
+
             allPositions.push(pos);
           });
         });
